@@ -218,12 +218,19 @@ module ActiveRecordQueryCounter
     # executed on that connection will be appended to the list until it is unregistered.
     # Registering a connection always replaces any list already registered for it.
     #
+    # The list is bound to the counter that is active when the transaction is opened. Queries
+    # counted by a different counter (e.g. a nested `count_queries` block) are not appended,
+    # so the recorded query count for the transaction stays consistent with the counter that
+    # recorded the transaction.
+    #
     # @param connection [Object] the connection adapter the transaction was opened on
     # @return [Array<ActiveRecordQueryCounter::QueryInfo>] the registered query list
     # @api private
     def register_transaction_queries(connection)
       registry = ActiveSupport::IsolatedExecutionState[:active_record_query_counter_transaction_queries] ||= {}
-      registry[connection] = []
+      queries = []
+      registry[connection] = {counter: current_counter, queries: queries}
+      queries
     end
 
     # Remove the registered query list for a connection when its transaction has ended.
@@ -451,11 +458,13 @@ module ActiveRecordQueryCounter
     end
 
     # The query list registered for the transaction currently open on a connection, or nil
-    # when the connection is unknown or has no open transaction.
+    # when the connection is unknown, has no open transaction, or the transaction was opened
+    # under a different counter than the current one.
     def transaction_queries(connection)
       return nil if connection.nil?
 
-      ActiveSupport::IsolatedExecutionState[:active_record_query_counter_transaction_queries]&.[](connection)
+      entry = ActiveSupport::IsolatedExecutionState[:active_record_query_counter_transaction_queries]&.[](connection)
+      entry[:queries] if entry && entry[:counter].equal?(current_counter)
     end
 
     def send_notification(name, start_time, end_time, payload = {})

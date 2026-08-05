@@ -292,6 +292,20 @@ RSpec.describe ActiveRecordQueryCounter do
       end
     end
 
+    it "does not count queries counted by a nested count_queries block in the transaction query count" do
+      ActiveRecordQueryCounter.count_queries do
+        TestModel.transaction do
+          TestModel.create!(name: "bar")
+          ActiveRecordQueryCounter.count_queries do
+            TestModel.create!(name: "baz")
+          end
+        end
+
+        expect(ActiveRecordQueryCounter.query_count).to eq 1
+        expect(ActiveRecordQueryCounter.transactions.first.query_count).to eq 1
+      end
+    end
+
     it "does not attach queries run outside of a transaction" do
       ActiveRecordQueryCounter.count_queries do
         TestModel.where(name: "A").to_a
