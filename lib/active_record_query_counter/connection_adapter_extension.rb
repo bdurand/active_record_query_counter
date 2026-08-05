@@ -3,11 +3,6 @@
 module ActiveRecordQueryCounter
   # Module to prepend to the connection adapter to inject the counting behavior.
   module ConnectionAdapterExtension
-    # Clock used to measure the CPU time consumed by the current thread while a query runs.
-    # It is not available on every platform (e.g. Windows), in which case CPU time is not
-    # measured and is treated as zero.
-    CPU_CLOCK_ID = (Process::CLOCK_THREAD_CPUTIME_ID if defined?(Process::CLOCK_THREAD_CPUTIME_ID))
-
     # Connection adapter methods that establish, verify, or reconnect the underlying database
     # connection. When these run inside a query (for example when a stale connection is
     # re-established after an idle period or a database failover), the wall clock time they
@@ -34,11 +29,12 @@ module ActiveRecordQueryCounter
       # @param sql [String] the SQL statement being executed
       # @param name [String, nil] the name of the query
       # @param binds [Array] the bind parameters
+      # @param connection [Object, nil] the connection adapter the query is being executed on
       # @yield executes the query and returns its result
       # @return [Object] the result of the query
-      def measure_query(sql, name, binds)
+      def measure_query(sql, name, binds, connection = nil)
         gc_start = GC.total_time
-        cpu_start = current_cpu_time
+        cpu_start = ActiveRecordQueryCounter.current_cpu_time
         previous_timer = ActiveRecordQueryCounter.start_connection_timer
         start_time = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         begin
@@ -48,26 +44,17 @@ module ActiveRecordQueryCounter
         end
         if result.is_a?(ActiveRecord::Result)
           end_time = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-          cpu_time = current_cpu_time - cpu_start
+          cpu_time = ActiveRecordQueryCounter.current_cpu_time - cpu_start
           gc_time = (GC.total_time - gc_start) / 1_000_000_000.0
-          ActiveRecordQueryCounter.add_query(sql, name, binds, result.length, start_time, end_time, gc_time, cpu_time, connection_time)
+          ActiveRecordQueryCounter.add_query(sql, name, binds, result.length, start_time, end_time, gc_time, cpu_time, connection_time, connection: connection)
         end
         result
-      end
-
-      private
-
-      # The current thread CPU time in seconds, or 0.0 when the platform does not support it.
-      #
-      # @return [Float]
-      def current_cpu_time
-        CPU_CLOCK_ID ? Process.clock_gettime(CPU_CLOCK_ID) : 0.0
       end
     end
 
     module InternalExecQuery
       def internal_exec_query(sql, name = nil, binds = [], **kwargs)
-        ConnectionAdapterExtension.measure_query(sql, name, binds) { super }
+        ConnectionAdapterExtension.measure_query(sql, name, binds, self) { super }
       end
     end
 

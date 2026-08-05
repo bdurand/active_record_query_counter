@@ -14,6 +14,9 @@ It measures database usage within a block of code, including:
 - The number of transactions used
 - The total time spent inside transactions
 - The number of transactions that were rolled back
+- The queries executed inside each transaction, with the time each one took
+- The GC time and CPU time spent inside each transaction
+- The idle time inside each transaction spent waiting on things other than the database
 
 This gem is designed to help you:
 
@@ -142,14 +145,21 @@ Triggered when a query exceeds the row_count threshold with the payload:
 Triggered when a transaction exceeds the transaction_time threshold with the payload:
 
 - `:trace` - The stack trace of where the transaction was completed.
+- `:queries` - An array of `ActiveRecordQueryCounter::QueryInfo` objects for the queries executed within the transaction. Each object includes the SQL statement, query name, row count, and timing details. Bind parameter values are not included.
+- `:gc_time` - The GC time that elapsed while the transaction was open (in milliseconds).
+- `:cpu_time` - The thread CPU time spent while the transaction was open (in milliseconds).
+- `:idle_time` - The estimated time the transaction was open but not spent executing queries, running Ruby code, or paused for garbage collection (in milliseconds). A large value indicates the process was waiting on something other than the database (an HTTP request, a sleep, a lock, etc.) while it held the transaction open.
 
 ##### 4. active_record_query_counter.transaction_count notification
 
 Triggered when transactions exceed the transaction_count threshold with the payload:
 
-- `:transactions` - An array of `ActiveRecordQueryCounter::TransactionInfo` objects.
+- `:transactions` - An array of `ActiveRecordQueryCounter::TransactionInfo` objects. Each object includes the number of queries executed within the transaction (`query_count`), the GC time (`gc_time`) and thread CPU time (`cpu_time`) in seconds spent while the transaction was open, and the estimated idle time (`idle_time`) in seconds spent waiting on things other than the database.
 
 The duration of the notification event is the time between when the first transaction was started and the last transaction was completed.
+
+> [!NOTE]
+> The full query details for a transaction are only available in the `transaction_time` notification payload. They are released after the notification fires; the `TransactionInfo` objects retained for the duration of a `count_queries` block hold only counts and timings so that memory stays flat even when many transactions are created. Query details are also only collected while queries are being counted inside a `count_queries` block (or the bundled middleware).
 
 #### Setting Thresholds
 
