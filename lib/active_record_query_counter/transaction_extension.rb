@@ -16,6 +16,9 @@ module ActiveRecordQueryCounter
     def initialize(...)
       super
       @active_record_query_counter_start_time = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      @active_record_query_counter_gc_start = GC.total_time
+      @active_record_query_counter_cpu_start = ActiveRecordQueryCounter.current_cpu_time
+      @active_record_query_counter_queries = ActiveRecordQueryCounter.register_transaction_queries(connection)
     end
 
     def commit(...)
@@ -44,8 +47,17 @@ module ActiveRecordQueryCounter
       return unless start_time
 
       @active_record_query_counter_start_time = nil
+      ActiveRecordQueryCounter.unregister_transaction_queries(connection)
       end_time = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      ActiveRecordQueryCounter.add_transaction(start_time, end_time)
+      gc_time = (GC.total_time - @active_record_query_counter_gc_start) / 1_000_000_000.0
+      cpu_time = ActiveRecordQueryCounter.current_cpu_time - @active_record_query_counter_cpu_start
+      ActiveRecordQueryCounter.add_transaction(
+        start_time,
+        end_time,
+        queries: @active_record_query_counter_queries,
+        gc_time: gc_time,
+        cpu_time: cpu_time
+      )
       ActiveRecordQueryCounter.increment_rollbacks if rollback
     end
   end

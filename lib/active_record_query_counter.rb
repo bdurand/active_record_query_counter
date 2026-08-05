@@ -4,7 +4,9 @@ require "securerandom"
 
 require_relative "active_record_query_counter/connection_adapter_extension"
 require_relative "active_record_query_counter/counter"
+require_relative "active_record_query_counter/query_info"
 require_relative "active_record_query_counter/thresholds"
+require_relative "active_record_query_counter/transaction_details"
 require_relative "active_record_query_counter/transaction_info"
 require_relative "active_record_query_counter/transaction_extension"
 
@@ -25,6 +27,10 @@ module ActiveRecordQueryCounter
 
   IGNORED_STATEMENTS = %w[SCHEMA EXPLAIN].freeze
   private_constant :IGNORED_STATEMENTS
+
+  # Clock used to measure the CPU time consumed by the current thread. It is not available on
+  # every platform (e.g. Windows), in which case CPU time is not measured and is treated as zero.
+  CPU_CLOCK_ID = (Process::CLOCK_THREAD_CPUTIME_ID if defined?(Process::CLOCK_THREAD_CPUTIME_ID))
 
   @lock = Mutex.new
   @default_thresholds = Thresholds.new
@@ -88,9 +94,11 @@ module ActiveRecordQueryCounter
     # @param cpu_time [Float] the thread CPU time in seconds spent while the query ran
     # @param connection_time [Float] the time in seconds spent establishing, verifying, or
     #   reconnecting the database connection while the query ran
+    # @param connection [Object, nil] the connection adapter the query was executed on; used to
+    #   attach the query to the transaction currently open on that connection, if any
     # @return [void]
     # @api private
-    def add_query(sql, name, binds, row_count, start_time, end_time, gc_time, cpu_time, connection_time = 0.0)
+    def add_query(sql, name, binds, row_count, start_time, end_time, gc_time, cpu_time, connection_time = 0.0, connection: nil)
       return if IGNORED_STATEMENTS.include?(name)
 
       counter = current_counter
@@ -101,6 +109,20 @@ module ActiveRecordQueryCounter
       counter.query_count += 1
       counter.row_count += row_count
       counter.query_time += query_time
+
+      queries = transaction_queries(connection)
+      if queries
+        queries << QueryInfo.new(
+          sql: sql,
+          name: name,
+          row_count: row_count,
+          start_time: start_time,
+          end_time: end_time,
+          gc_time: gc_time,
+          cpu_time: cpu_time,
+          connection_time: connection_time
+        )
+      end
 
       # The notification duration is the database query time, so the event ends that long after
       # it started rather than at the raw wall clock end time.
@@ -126,18 +148,50 @@ module ActiveRecordQueryCounter
     #
     # @param start_time [Float] the time the transaction started
     # @param end_time [Float] the time the transaction ended
+    # @param queries [Array<ActiveRecordQueryCounter::QueryInfo>] the queries executed within
+    #   the transaction
+    # @param gc_time [Float] the GC time in seconds that elapsed while the transaction was open
+    # @param cpu_time [Float] the thread CPU time in seconds spent while the transaction was open
     # @return [void]
     # @api private
-    def add_transaction(start_time, end_time)
+    def add_transaction(start_time, end_time, queries: [], gc_time: 0.0, cpu_time: 0.0)
       counter = current_counter
       return unless counter.is_a?(Counter)
 
-      trace = backtrace
-      counter.add_transaction(trace: trace, start_time: start_time, end_time: end_time)
+      # The details object holds the full query information. Only the counts and timings
+      # derived from it are retained on the counter; the details are released when this
+      # method returns so the query data does not accumulate in memory.
+      details = TransactionDetails.new(
+        start_time: start_time,
+        end_time: end_time,
+        trace: backtrace,
+        queries: queries,
+        gc_time: gc_time,
+        cpu_time: cpu_time
+      )
+
+      counter.add_transaction(
+        trace: details.trace,
+        start_time: start_time,
+        end_time: end_time,
+        query_count: details.query_count,
+        gc_time: gc_time,
+        cpu_time: cpu_time,
+        idle_time: details.idle_time
+      )
 
       transaction_time_threshold = counter.thresholds.transaction_time || -1
       if transaction_time_threshold.between?(0, end_time - start_time)
-        send_notification("transaction_time", start_time, end_time, trace: backtrace)
+        send_notification(
+          "transaction_time",
+          start_time,
+          end_time,
+          trace: details.trace,
+          queries: details.queries,
+          gc_time: (gc_time * 1000.0).round(6),
+          cpu_time: (cpu_time * 1000.0).round(6),
+          idle_time: (details.idle_time * 1000.0).round(6)
+        )
       end
     end
 
@@ -150,6 +204,43 @@ module ActiveRecordQueryCounter
       return unless counter.is_a?(Counter)
 
       counter.rollback_count += 1
+    end
+
+    # The current thread CPU time in seconds, or 0.0 when the platform does not support it.
+    #
+    # @return [Float]
+    # @api private
+    def current_cpu_time
+      CPU_CLOCK_ID ? Process.clock_gettime(CPU_CLOCK_ID) : 0.0
+    end
+
+    # Register a new query list for a transaction that was opened on a connection. Queries
+    # executed on that connection will be appended to the list until it is unregistered.
+    # Registering a connection always replaces any list already registered for it.
+    #
+    # The list is bound to the counter that is active when the transaction is opened. Queries
+    # counted by a different counter (e.g. a nested `count_queries` block) are not appended,
+    # so the recorded query count for the transaction stays consistent with the counter that
+    # recorded the transaction.
+    #
+    # @param connection [Object] the connection adapter the transaction was opened on
+    # @return [Array<ActiveRecordQueryCounter::QueryInfo>] the registered query list
+    # @api private
+    def register_transaction_queries(connection)
+      registry = ActiveSupport::IsolatedExecutionState[:active_record_query_counter_transaction_queries] ||= {}
+      queries = []
+      registry[connection] = {counter: current_counter, queries: queries}
+      queries
+    end
+
+    # Remove the registered query list for a connection when its transaction has ended.
+    #
+    # @param connection [Object] the connection adapter the transaction was opened on
+    # @return [void]
+    # @api private
+    def unregister_transaction_queries(connection)
+      ActiveSupport::IsolatedExecutionState[:active_record_query_counter_transaction_queries]&.delete(connection)
+      nil
     end
 
     # Begin measuring the time spent establishing, verifying, or reconnecting the database
@@ -364,6 +455,16 @@ module ActiveRecordQueryCounter
 
     def connection_timer=(timer)
       ActiveSupport::IsolatedExecutionState[:active_record_query_counter_connection_timer] = timer
+    end
+
+    # The query list registered for the transaction currently open on a connection, or nil
+    # when the connection is unknown, has no open transaction, or the transaction was opened
+    # under a different counter than the current one.
+    def transaction_queries(connection)
+      return nil if connection.nil?
+
+      entry = ActiveSupport::IsolatedExecutionState[:active_record_query_counter_transaction_queries]&.[](connection)
+      entry[:queries] if entry && entry[:counter].equal?(current_counter)
     end
 
     def send_notification(name, start_time, end_time, payload = {})

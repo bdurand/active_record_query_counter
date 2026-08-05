@@ -229,6 +229,185 @@ RSpec.describe ActiveRecordQueryCounter do
         expect(ActiveRecordQueryCounter.last_transaction_end_time).to eq 5.0
       end
     end
+
+    it "records empty query and time values when a transaction is added without them" do
+      ActiveRecordQueryCounter.count_queries do
+        ActiveRecordQueryCounter.add_transaction(1.0, 5.0)
+        transaction = ActiveRecordQueryCounter.transactions.first
+        expect(transaction.query_count).to eq 0
+        expect(transaction.gc_time).to eq 0.0
+        expect(transaction.cpu_time).to eq 0.0
+        expect(transaction.idle_time).to eq 4.0
+      end
+    end
+
+    it "counts the queries run inside a transaction" do
+      ActiveRecordQueryCounter.count_queries do
+        TestModel.transaction do
+          TestModel.create!(name: "bar")
+          TestModel.create!(name: "baz")
+        end
+
+        transaction = ActiveRecordQueryCounter.transactions.first
+        expect(transaction.query_count).to eq 2
+      end
+    end
+
+    it "does not retain the query details on the transaction info" do
+      ActiveRecordQueryCounter.count_queries do
+        TestModel.transaction do
+          TestModel.create!(name: "bar")
+        end
+
+        transaction = ActiveRecordQueryCounter.transactions.first
+        expect(transaction).to_not respond_to(:queries)
+      end
+    end
+
+    it "attributes queries run inside a savepoint to the enclosing transaction" do
+      ActiveRecordQueryCounter.count_queries do
+        TestModel.transaction do
+          TestModel.create!(name: "bar")
+          TestModel.transaction(requires_new: true) do
+            TestModel.create!(name: "baz")
+          end
+        end
+
+        transactions = ActiveRecordQueryCounter.transactions
+        expect(transactions.size).to eq 1
+        expect(transactions.first.query_count).to eq 2
+      end
+    end
+
+    it "counts the queries run inside a rolled back transaction" do
+      ActiveRecordQueryCounter.count_queries do
+        TestModel.transaction do
+          TestModel.create!(name: "bar")
+          raise ActiveRecord::Rollback
+        end
+
+        transactions = ActiveRecordQueryCounter.transactions
+        expect(transactions.size).to eq 1
+        expect(transactions.first.query_count).to eq 1
+      end
+    end
+
+    it "does not count queries counted by a nested count_queries block in the transaction query count" do
+      ActiveRecordQueryCounter.count_queries do
+        TestModel.transaction do
+          TestModel.create!(name: "bar")
+          ActiveRecordQueryCounter.count_queries do
+            TestModel.create!(name: "baz")
+          end
+        end
+
+        expect(ActiveRecordQueryCounter.query_count).to eq 1
+        expect(ActiveRecordQueryCounter.transactions.first.query_count).to eq 1
+      end
+    end
+
+    it "does not attach queries run outside of a transaction" do
+      ActiveRecordQueryCounter.count_queries do
+        TestModel.where(name: "A").to_a
+        expect(ActiveRecordQueryCounter.query_count).to eq 1
+        expect(ActiveRecordQueryCounter.transactions).to eq []
+      end
+    end
+
+    it "records the gc time and cpu time for a transaction" do
+      ActiveRecordQueryCounter.count_queries do
+        TestModel.transaction do
+          TestModel.create!(name: "bar")
+        end
+
+        transaction = ActiveRecordQueryCounter.transactions.first
+        expect(transaction.gc_time).to be_a(Float)
+        expect(transaction.gc_time).to be >= 0
+        expect(transaction.cpu_time).to be_a(Float)
+        expect(transaction.cpu_time).to be >= 0
+      end
+    end
+
+    it "reports time waiting on things other than the database as idle time" do
+      ActiveRecordQueryCounter.count_queries do
+        TestModel.transaction do
+          TestModel.create!(name: "bar")
+          sleep(0.05)
+        end
+
+        transaction = ActiveRecordQueryCounter.transactions.first
+        expect(transaction.idle_time).to be >= 0.05
+        expect(transaction.idle_time).to be <= transaction.elapsed_time
+      end
+    end
+  end
+
+  describe "transaction idle time" do
+    def transaction_details(elapsed:, gc: 0.0, cpu: 0.0, queries: [])
+      query_infos = queries.collect do |query|
+        ActiveRecordQueryCounter::QueryInfo.new(
+          sql: "SELECT 1",
+          name: "TestModel Load",
+          row_count: 1,
+          start_time: 100.0,
+          end_time: 100.0 + query.fetch(:elapsed),
+          gc_time: query.fetch(:gc, 0.0),
+          cpu_time: query.fetch(:cpu, 0.0)
+        )
+      end
+      ActiveRecordQueryCounter::TransactionDetails.new(
+        start_time: 100.0,
+        end_time: 100.0 + elapsed,
+        trace: [],
+        queries: query_infos,
+        gc_time: gc,
+        cpu_time: cpu
+      )
+    end
+
+    it "subtracts the query, gc, and cpu time from the elapsed time" do
+      # Remaining after the 4s query is 6s; the gc (2 - 1) and cpu (3 - 1) outside
+      # of the query leave 6 - 1 - 2 = 3s unaccounted for.
+      details = transaction_details(elapsed: 10.0, gc: 2.0, cpu: 3.0, queries: [{elapsed: 4.0, gc: 1.0, cpu: 1.0}])
+      expect(details.idle_time).to eq 3.0
+    end
+
+    it "returns the full elapsed time when there are no queries and no gc or cpu time" do
+      details = transaction_details(elapsed: 10.0)
+      expect(details.idle_time).to eq 10.0
+    end
+
+    it "does not subtract gc and cpu time that occurred within queries" do
+      # The query wall clock time already contains its own gc and cpu time.
+      details = transaction_details(elapsed: 10.0, gc: 1.0, cpu: 1.0, queries: [{elapsed: 4.0, gc: 1.0, cpu: 1.0}])
+      expect(details.idle_time).to eq 6.0
+    end
+
+    it "subtracts only the larger of gc and cpu time when subtracting both would go negative" do
+      # Remaining is 10; 10 - 8 - 7 = -5, so fall back to 10 - max(8, 7) = 2.
+      details = transaction_details(elapsed: 10.0, gc: 8.0, cpu: 7.0)
+      expect(details.idle_time).to eq 2.0
+    end
+
+    it "never returns a negative value" do
+      details = transaction_details(elapsed: 1.0, gc: 5.0, cpu: 5.0)
+      expect(details.idle_time).to eq 0.0
+    end
+
+    it "returns zero when the queries consumed the whole elapsed time" do
+      details = transaction_details(elapsed: 4.0, queries: [{elapsed: 2.0}, {elapsed: 2.0}])
+      expect(details.idle_time).to eq 0.0
+    end
+
+    it "returns zero when the query time exceeds the elapsed time" do
+      details = transaction_details(elapsed: 4.0, queries: [{elapsed: 5.0}])
+      expect(details.idle_time).to eq 0.0
+    end
+
+    it "returns zero when no time elapsed" do
+      details = transaction_details(elapsed: 0.0, gc: 1.0)
+      expect(details.idle_time).to eq 0.0
+    end
   end
 
   describe "counting rollbacks" do
@@ -363,6 +542,22 @@ RSpec.describe ActiveRecordQueryCounter do
       expect(notifications.size).to eq 1
       expect(notifications.first[:trace]).to be_a(Array)
       expect(notifications.first[:duration]).to be > 0
+      expect(notifications.first[:gc_time]).to be_a(Float)
+      expect(notifications.first[:cpu_time]).to be_a(Float)
+      expect(notifications.first[:idle_time]).to be_a(Float)
+      expect(notifications.first[:idle_time]).to be >= 0
+
+      queries = notifications.first[:queries]
+      expect(queries.size).to eq 1
+      query = queries.first
+      expect(query).to be_a(ActiveRecordQueryCounter::QueryInfo)
+      expect(query.sql).to include "INSERT"
+      expect(query.name).to be_a(String)
+      expect(query.row_count).to be_a(Integer)
+      expect(query.elapsed_time).to be >= 0
+      expect(query.gc_time).to be_a(Float)
+      expect(query.cpu_time).to be_a(Float)
+      expect(query.connection_time).to be_a(Float)
     end
 
     it "does not send a notification when the transaction time does not exceed the threshold" do
@@ -386,6 +581,7 @@ RSpec.describe ActiveRecordQueryCounter do
       expect(notifications.size).to eq 1
       expect(notifications.first[:transactions].size).to eq 2
       expect(notifications.first[:duration]).to be > notifications.first[:transactions].first.elapsed_time
+      expect(notifications.first[:transactions].first.query_count).to eq 1
     end
 
     it "does not send a notification when the transaction count does not exceed the threshold" do

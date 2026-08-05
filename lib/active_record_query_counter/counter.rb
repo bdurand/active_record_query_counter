@@ -41,9 +41,14 @@ module ActiveRecordQueryCounter
     # @param trace [Array<String>] the trace of the transaction
     # @param start_time [Float] the monotonic time when the transaction began
     # @param end_time [Float] the monotonic time when the transaction ended
+    # @param query_count [Integer] the number of queries executed within the transaction
+    # @param gc_time [Float] the GC time in seconds that elapsed while the transaction was open
+    # @param cpu_time [Float] the thread CPU time in seconds spent while the transaction was open
+    # @param idle_time [Float] the time in seconds the transaction was open but not spent on
+    #   queries, Ruby code, or garbage collection
     # @return [void]
     # @api private
-    def add_transaction(trace:, start_time:, end_time:)
+    def add_transaction(trace:, start_time:, end_time:, query_count: 0, gc_time: 0.0, cpu_time: 0.0, idle_time: 0.0)
       trace_transactions = @transactions_hash[trace]
       if trace_transactions
         # Memory optimization so that we don't store duplicate traces for every transaction in a loop.
@@ -53,7 +58,7 @@ module ActiveRecordQueryCounter
         @transactions_hash[trace] = trace_transactions
       end
 
-      trace_transactions << TransactionInfo.new(start_time: start_time, end_time: end_time, trace: trace)
+      trace_transactions << TransactionInfo.new(start_time: start_time, end_time: end_time, trace: trace, query_count: query_count, gc_time: gc_time, cpu_time: cpu_time, idle_time: idle_time)
     end
 
     # Return the number of transactions that have been tracked by the counter.
